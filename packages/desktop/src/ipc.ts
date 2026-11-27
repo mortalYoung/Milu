@@ -18,6 +18,7 @@ import { recordBootMarks } from "./boot.ts";
 import { widgetUrl } from "./widget-url.ts";
 
 const DIALOG_TIMEOUT_MS = 5 * 60_000;
+const SETTLE_TIMEOUT_MS = 3_000;
 const PARTIAL_INTERVAL_MS = 32;
 
 interface ServerEvent {
@@ -34,6 +35,28 @@ export interface WindowMover {
 	moveBy(sender: WebContents, dx: number, dy: number): void;
 }
 
+type Drain = "drained" | "timeout" | "failed";
+
+async function drain(waiting: Promise<void>, ms: number): Promise<Drain> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const timeout = new Promise<Drain>((resolve) => {
+		timer = setTimeout(() => resolve("timeout"), ms);
+	});
+	try {
+		return await Promise.race([waiting.then((): Drain => "drained"), timeout]);
+	} catch (error) {
+		console.error("ipc: flush failed:", error);
+		return "failed";
+	} finally {
+		if (timer !== undefined) clearTimeout(timer);
+	}
+}
+
+function runOf(data: unknown): number | undefined {
+	const run = (data as { run?: unknown } | undefined)?.run;
+	return typeof run === "number" ? run : undefined;
+}
+
 function reason(error: unknown): string {
 	return error instanceof Error ? error.message : String(error);
 }
@@ -42,6 +65,7 @@ export class IpcServer {
 	private readonly _windows = new Set<WebContents>();
 	private readonly _askings = new Map<string, { settle: (value: unknown) => void }>();
 	private readonly _partials = new Map<string, unknown>();
+	private readonly _settling = new Set<string>();
 	private _partialTimer: ReturnType<typeof setTimeout> | null = null;
 	private readonly _cleanup: (() => void)[] = [];
 	private readonly _handlers: Handlers;
@@ -93,9 +117,10 @@ export class IpcServer {
 		const subscriptions = [
 			this._backend.sessions.onEntry(({ session, entry }) => {
 				this._broadcast({ type: "entry", session, entry });
-				if (entry.entry.type === "custom" && (entry.entry.customType === "agent/start" || entry.entry.customType === "agent/end")) {
-					this._broadcast({ type: "live", event: { type: "status", session, running: entry.entry.customType === "agent/start" } });
+				if (entry.entry.type === "custom" && entry.entry.customType === "agent/start") {
+					this._broadcast({ type: "live", event: { type: "status", session, running: true } });
 				}
+				if (entry.entry.type === "custom" && entry.entry.customType === "agent/end") this._idle(session, runOf(entry.entry.data));
 				if (entry.entry.type !== "custom" || entry.entry.customType !== "escalation/request" || this._looking(session)) return;
 				const request = entry.entry.data as { command?: unknown; from?: unknown; to?: unknown } | undefined;
 				this._notify({
@@ -131,13 +156,8 @@ export class IpcServer {
 				}
 				if (event.type === "run_start") this._broadcast({ type: "live", event: { type: "status", session, running: true } });
 				if (event.type === "run_end") {
-					this._partials.delete(session);
 					if (!this._looking(session)) void this._notifyRunEnd(session, event.error);
-					const status = { type: "status" as const, session, running: false };
-					void this._backend.sessions
-						.get(session)
-						.flush()
-						.then(() => this._broadcast({ type: "live", event: status }));
+					this._idle(session, event.run);
 				}
 			}),
 			this._backend.selection.onChange((selected) => {
@@ -208,6 +228,24 @@ export class IpcServer {
 
 	private _broadcast(message: ServerEvent): void {
 		for (const sender of this._windows) this._send(sender, message);
+	}
+
+	/** 界面不得领先于事实：等写队列排空再宣布不在运行，排空失败或超时也照常宣布。 */
+	private _idle(session: string, run: number | undefined): void {
+		const key = `${session}:${run ?? "?"}`;
+		if (this._settling.has(key)) return;
+		this._settling.add(key);
+		this._partials.delete(session);
+		void (async () => {
+			const outcome = await drain(this._backend.sessions.get(session).flush(), SETTLE_TIMEOUT_MS);
+			if (outcome !== "drained") console.error(`ipc: "${session}" announced idle without a drained log (${outcome}); the tail may still be on its way to disk`);
+			this._broadcast({ type: "live", event: { type: "status", session, running: false } });
+		})()
+			.catch((error: unknown) => {
+				console.error(`ipc: announcing idle for "${session}" failed:`, error);
+				this._broadcast({ type: "live", event: { type: "status", session, running: false } });
+			})
+			.finally(() => this._settling.delete(key));
 	}
 
 	private _dialogFor(sender: WebContents) {

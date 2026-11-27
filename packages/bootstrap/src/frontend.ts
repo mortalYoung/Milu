@@ -185,6 +185,17 @@ export async function createFrontEnd(deps: FrontEndDeps): Promise<FrontEnd> {
 	let hydrated = false;
 	// ——— what the shell applies ———
 
+	/** 用会话行里的 running 覆盖本地：事件丢一次也不会停在运行中。 */
+	const reconcile = (session: string | null): void => {
+		if (session === null || session === "") return;
+		const row = sessions.get(session);
+		if (row === undefined) return;
+		transcript.markRunning(session, row.running);
+		if (row.running) return;
+		transcript.setStopping(session, false);
+		transcript.clearPartial(session);
+	};
+
 	const apply = (snapshot: Snapshot): void => {
 		applying = true;
 		try {
@@ -202,6 +213,7 @@ export async function createFrontEnd(deps: FrontEndDeps): Promise<FrontEnd> {
 		if (snapshot.selected) void transcript.open(snapshot.selected);
 		hydrated = true;
 		shell(snapshot.sessions);
+		reconcile(snapshot.selected);
 	};
 	// ——— the first paint ———
 
@@ -272,7 +284,7 @@ export async function createFrontEnd(deps: FrontEndDeps): Promise<FrontEnd> {
 						return;
 					}
 					workbench.showView(null);
-					void sessions.refresh();
+					void sessions.refresh().then(() => reconcile(selection.store.getState().selected));
 					if (name) void transcript.open(name);
 				}),
 			});
